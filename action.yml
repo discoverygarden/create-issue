@@ -130,11 +130,23 @@ runs:
 
     - name: Login to jira
       if: ${{ steps.automerge.outputs.mergable  == 'false' }}
-      uses: atlassian/gajira-login@master
+      id: jira-login
+      run: |
+        # Resolve the cloudId and use the Atlassian API gateway: service-account
+        # API tokens do not authenticate against the site URL directly.
+        base="${JIRA_URL%/}"
+        cloud_id=$(curl -fsS "$base/_edge/tenant_info" | jq -er '.cloudId')
+        api="https://api.atlassian.com/ex/jira/$cloud_id/rest/api/2"
+        if ! code=$(curl -sS -o /dev/null -w '%{http_code}' -u "$JIRA_USER:$JIRA_TOKEN" "$api/myself") || [ "$code" != 200 ]; then
+          echo "::error::Jira login failed (HTTP ${code:-n/a}) against the Atlassian API gateway"
+          exit 1
+        fi
+        echo "api=$api" >> "$GITHUB_OUTPUT"
       env:
-        JIRA_BASE_URL: ${{ inputs.jira-url }}
-        JIRA_USER_EMAIL: ${{ inputs.jira-user }}
-        JIRA_API_TOKEN: ${{ inputs.jira-token }}
+        JIRA_URL: ${{ inputs.jira-url }}
+        JIRA_USER: ${{ inputs.jira-user }}
+        JIRA_TOKEN: ${{ inputs.jira-token }}
+      shell: bash
 
     - name: Set Jira Info
       if: ${{ steps.automerge.outputs.mergable  == 'false' }}
@@ -145,9 +157,9 @@ runs:
         pr_title: '${{ steps.pr-info.outputs.title }}'
         pull_url: '${{ inputs.pull-url }}'
       run: |
-        echo "summary=${summary:-pr_title}" >> $GITHUB_OUTPUT
+        echo "summary=${summary:-$pr_title}" >> $GITHUB_OUTPUT
         echo "description<<EOF" >> $GITHUB_OUTPUT
-        echo "${description:-pr_title}" >> $GITHUB_OUTPUT
+        echo "${description:-$pr_title}" >> $GITHUB_OUTPUT
         echo "EOF" >> $GITHUB_OUTPUT
         echo "test_field=${test_field:-customfield_10027}" >> $GITHUB_OUTPUT
         echo "instructions_field=${instructions_field:-customfield_10028}" >> $GITHUB_OUTPUT
@@ -156,26 +168,61 @@ runs:
     - name: Create issue
       if: ${{ steps.automerge.outputs.mergable  == 'false' }}
       id: ticket
-      uses: atlassian/gajira-create@master
-      with:
-        project: ${{ inputs.project }}
-        issuetype: Task
-        summary: ${{ steps.jira-info.outputs.summary }}
-        description: |
-          ${{ steps.jira-info.outputs.description }}
-          ${{ inputs.pull-url }}
-        fields: |
-          {
-            "${{ steps.jira-info.outputs.test_field }}": "${{ inputs.test-case }}",
-            "${{ steps.jira-info.outputs.instructions_field }}": "${{ inputs.deployment-instructions }}"
-          }
+      run: |
+        payload=$(jq -n \
+          --arg project "$PROJECT" \
+          --arg summary "$SUMMARY" \
+          --arg description "$DESCRIPTION"$'\n'"$PULL_URL" \
+          --arg test_field "$TEST_FIELD" --arg test_case "$TEST_CASE" \
+          --arg instr_field "$INSTR_FIELD" --arg instructions "$INSTRUCTIONS" \
+          '{fields: {
+              project: {key: $project},
+              issuetype: {name: "Task"},
+              summary: $summary,
+              description: $description,
+              ($test_field): $test_case,
+              ($instr_field): $instructions
+          }}')
+        resp=$(curl -sS -w '\n%{http_code}' -u "$JIRA_USER:$JIRA_TOKEN" \
+          -H 'Content-Type: application/json' -X POST -d "$payload" "$API/issue")
+        code=${resp##*$'\n'}; body=${resp%$'\n'*}
+        if [ "$code" != 201 ]; then
+          echo "::error::Jira issue create failed (HTTP $code): $body"
+          exit 1
+        fi
+        echo "issue=$(jq -er '.key' <<< "$body")" >> "$GITHUB_OUTPUT"
+      env:
+        API: ${{ steps.jira-login.outputs.api }}
+        JIRA_USER: ${{ inputs.jira-user }}
+        JIRA_TOKEN: ${{ inputs.jira-token }}
+        PROJECT: ${{ inputs.project }}
+        SUMMARY: ${{ steps.jira-info.outputs.summary }}
+        DESCRIPTION: ${{ steps.jira-info.outputs.description }}
+        PULL_URL: ${{ inputs.pull-url }}
+        TEST_FIELD: ${{ steps.jira-info.outputs.test_field }}
+        TEST_CASE: ${{ inputs.test-case }}
+        INSTR_FIELD: ${{ steps.jira-info.outputs.instructions_field }}
+        INSTRUCTIONS: ${{ inputs.deployment-instructions }}
+      shell: bash
 
     - name: Put ticket in todo
       if: ${{ steps.automerge.outputs.mergable  == 'false' }}
-      uses: atlassian/gajira-transition@master
-      with:
-        issue: ${{ steps.ticket.outputs.issue }}
-        transition: ${{ inputs.transition }}
+      run: |
+        tid=$(curl -fsS -u "$JIRA_USER:$JIRA_TOKEN" "$API/issue/$ISSUE/transitions" \
+          | jq -r --arg t "$TRANSITION" '[.transitions[] | select((.name | ascii_downcase) == ($t | ascii_downcase))][0].id // empty')
+        if [ -z "$tid" ]; then
+          echo "::error::No transition named '$TRANSITION' available on $ISSUE"
+          exit 1
+        fi
+        curl -fsS -u "$JIRA_USER:$JIRA_TOKEN" -H 'Content-Type: application/json' -X POST \
+          -d "$(jq -n --arg id "$tid" '{transition: {id: $id}}')" "$API/issue/$ISSUE/transitions"
+      env:
+        API: ${{ steps.jira-login.outputs.api }}
+        JIRA_USER: ${{ inputs.jira-user }}
+        JIRA_TOKEN: ${{ inputs.jira-token }}
+        ISSUE: ${{ steps.ticket.outputs.issue }}
+        TRANSITION: ${{ inputs.transition }}
+      shell: bash
 
     # - name: Prepend Ticket ID to Pull Request
     #   if: ${{ steps.automerge.outputs.mergable  == 'false' }}
